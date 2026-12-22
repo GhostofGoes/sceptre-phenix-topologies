@@ -504,7 +504,7 @@ The PLCs, the ot-sim devices, the simulation nodes, and the routers have no agen
   `wireshark`, `tshark`, `mbpoll`, `polkitd`, `jq`, `python3-pip` and pydantic
   2.11.7 (pip), `python3-venv`, `zip`, `unzip`, `gnupg`, and `rsyslog`, 28 GB disk.
 - **Contents:**
-  - OpenPLC Editor 4.3.4, the Linux AppImage unpacked to `/opt/openplc-editor`
+  - OpenPLC Editor 4.4.1, the Linux AppImage unpacked to `/opt/openplc-editor`
     (no FUSE) with a launcher that passes `--no-sandbox`.
   - Chromium from the xtradeb PPA, the same way as in `cm-desktop`, for the
     FUXA editor and the OpenPLC REST UI.
@@ -527,7 +527,7 @@ The PLCs, the ot-sim devices, the simulation nodes, and the routers have no agen
     `cm-desktop`.
 - **Build:** the commands above, with `<name>` set to `cm-ews`.
 - **Used by:** `ews`.
-- **Pinned versions:** OpenPLC Editor `4.3.4` (SHA-256 `27718205...124cdd2`),
+- **Pinned versions:** OpenPLC Editor `4.4.1` (SHA-256 `7f1ea9a5...0dc81d`),
   `BAC0==2026.7.25`, `pymodbus==3.16.2`, `asyncua==2.1.0`, the Wazuh agent
   `4.14.10-1` (Chromium as in `cm-desktop`). `opcua-client` is not used: its current release needs
   Python 3.14, and noble has 3.12.

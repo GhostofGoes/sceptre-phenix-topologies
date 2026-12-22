@@ -83,6 +83,9 @@ spec:
       # asyncua, and xrdp for the vendor's Guacamole session. The topology injects the
       # vendor account setup (phenix-injects/ews/).
       export DEBIAN_FRONTEND=noninteractive
+      # Upstream publishes no signature and no checksum file. It also built the
+      # assets of release 4.3.4 again on 2026-11-23 without a new tag. So a
+      # checksum that stops matching can mean that upstream built the asset again.
       OPENPLC_EDITOR_VERSION=4.4.1
       OPENPLC_EDITOR_SHA256=7f1ea9a59bbba67e3eb317cb5d2bcaca117d1a32f79067a53b228fa9e80dc81d
       apt-get update

@@ -8,7 +8,8 @@ spec:
       hostname: test1
     hardware:
       drives:
-      - image: ubuntu.qc2
+      - image: noble.qc2
+      memory: 2048
       os_type: linux
     network:
       interfaces:
@@ -23,7 +24,8 @@ spec:
       hostname: test2
     hardware:
       drives:
-      - image: ubuntu.qc2
+      - image: noble.qc2
+      memory: 2048
       os_type: linux
     network:
       interfaces:

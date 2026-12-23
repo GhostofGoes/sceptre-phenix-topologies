@@ -37,39 +37,47 @@ forwarding, so the ground-truth module of each OT-sim device can send its data
 to Elasticsearch on `grafana`.
 
 The phēnix topology config in this repository include VM disk references to
-`ot-sim.qc2` and `grafana.qc2`. Recipes for both images are in the
+`ot-sim.qc2` and `grafana.qc2`.
+
+The [ot-sim](https://github.com/patsec/ot-sim) repository publishes
+`ot-sim.qc2`, which already includes minimega's `miniccc` agent. To download it,
+install [ORAS](https://oras.land/docs/installation/), then run the following
+commands on the server where phēnix is running.
+
+```
+cd /phenix/images
+oras pull ghcr.io/patsec/ot-sim.qc2:main
+```
+
+The recipe for `grafana.qc2` is in the
 [sceptre-phenix-images](https://github.com/sandialabs/sceptre-phenix-images)
 repository. Its Makefile runs `phenix` in the phēnix Docker container and gives
 it paths in the clone, so the clone must be under `/phenix`, which the container
 sees at the same path.
 
-If you added the `ot-sim` and `grafana` image configs from this repository's
-former `phenix-images` directory, delete them first, because the Makefile stops
-when an image config with the same name exists.
+If you added the `grafana` image config from this repository's former
+`phenix-images` directory, delete it first, because the Makefile stops when an
+image config with the same name exists.
 
 ```
-docker exec phenix phenix image delete ot-sim
 docker exec phenix phenix image delete grafana
 ```
 
-To build the images, run the following commands on the server where the phēnix
+To build the image, run the following commands on the server where the phēnix
 Docker container is running.
 
 ```
 git clone https://github.com/sandialabs/sceptre-phenix-images.git /phenix/sceptre-phenix-images
 cd /phenix/sceptre-phenix-images
-make ot-sim
 make grafana
 ```
 
-After each build, the Makefile injects minimega's `miniccc` agent into the
-image. It takes the binary from `/phenix/miniccc`, or from `miniccc` at the top
-of the clone. Use a statically linked `miniccc` (built with `CGO_ENABLED=0`):
-`ot-sim.qc2` is Ubuntu focal, and the `miniccc` in minimega's container needs a
-newer glibc than focal has.
+After the build, the Makefile injects the `miniccc` agent into the image. It
+takes the binary from `/phenix/miniccc`, or from `miniccc` at the top of the
+clone.
 
-Then, move the image files to the `/phenix/images` directory so phenix and
-minimega know where to grab them from.
+Then, move `grafana.qc2` to the `/phenix/images` directory so phenix and
+minimega know where to grab it from.
 
 To create an experiment, add the topology and scenario file from
 `phenix-configs` to the phēnix store either via the command line or the UI.

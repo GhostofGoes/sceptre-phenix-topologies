@@ -9,6 +9,7 @@ spec:
     hardware:
       drives:
       - image: noble.qc2
+      memory: 2048
       os_type: linux
     network:
       interfaces:
@@ -24,6 +25,7 @@ spec:
     hardware:
       drives:
       - image: noble.qc2
+      memory: 2048
       os_type: linux
     network:
       interfaces:

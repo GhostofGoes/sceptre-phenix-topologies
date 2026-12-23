@@ -3,7 +3,8 @@
 # guests running, guests on C2, and stop. The disk images are built from
 # sceptre-phenix-images, or taken from its weekly release when a manual run
 # asks for that (an image with no release is still built, and a released one
-# gets this job's miniccc). Nodes whose image no recipe builds stay off, and
+# gets this job's miniccc). The ot-sim image always comes from patsec/ot-sim,
+# which publishes it. Nodes whose image no recipe builds stay off, and
 # the booted guests' memory is scaled to the runner;
 # .github/e2e/run_topology.py records every such adaptation, and where each
 # image came from, with the results. The cluster job runs three experiments
@@ -53,6 +54,7 @@ env:
   IMAGES_REPOSITORY: GhostofGoes/sceptre-phenix-images
   IMAGES_REF: ci-e2e-minimega
   IMAGES_RELEASES: ghcr.io/sandialabs/sceptre-phenix-images
+  OT_SIM_IMAGE: ghcr.io/patsec/ot-sim.qc2:main
   IMAGE_SOURCE: ${{ inputs.images || 'built' }}
 
 jobs:
@@ -126,21 +128,28 @@ jobs:
           persist-credentials: false
 
       - name: Set up oras
-        if: env.IMAGE_SOURCE == 'released'
+        if: env.IMAGE_SOURCE == 'released' || matrix.image == 'ot-sim'
         uses: oras-project/setup-oras@v2.0.1
 
       # A released image is used as published; an image with no release at the
-      # tag is built like the rest.
+      # tag is built like the rest, except ot-sim, which has no recipe.
       - name: Pull the released image
         id: released
-        if: env.IMAGE_SOURCE == 'released'
+        if: env.IMAGE_SOURCE == 'released' || matrix.image == 'ot-sim'
         env:
           IMAGE: ${{ matrix.image }}
           TAG: ${{ inputs.release-tag || 'latest' }}
         run: |
           set -euo pipefail
           ref="$IMAGES_RELEASES/$IMAGE.qc2:$TAG"
+          if [ "$IMAGE" = ot-sim ]; then
+            ref=$OT_SIM_IMAGE
+          fi
           if ! desc=$(oras manifest fetch --descriptor "$ref"); then
+            if [ "$IMAGE" = ot-sim ]; then
+              echo "::error::cannot read $ref, and sceptre-phenix-images has no ot-sim recipe"
+              exit 1
+            fi
             echo "::notice::$ref is not published; building $IMAGE instead"
             echo "pulled=false" >> "$GITHUB_OUTPUT"
             exit 0

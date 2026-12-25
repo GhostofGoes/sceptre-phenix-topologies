@@ -9,11 +9,21 @@
 # .github/e2e/run_topology.py records every such adaptation, and where each
 # image came from, with the results. The cluster job runs three experiments
 # at once on a head node and two compute nodes (.github/e2e/run_cluster.py).
+#
+# Runs for a pull request, a push to main and by hand. A pull request runs what
+# its changes can affect (.github/e2e/plan.py); the other runs, everything. A
+# draft pull request runs it only with the ci-full label, from the moment that
+# the label is added.
 name: E2E
 
 on:
+  pull_request:
+    # labeled: only ci-full starts jobs. closed: only to cancel this PR's runs
+    # (see concurrency); jobs skip it.
+    types: [opened, synchronize, reopened, ready_for_review, labeled, closed]
   push:
-    branches: ['ci-e2e-minimega']
+    branches: [main]
+    paths-ignore: ['**.md']
   workflow_dispatch:
     inputs:
       topologies:
@@ -41,10 +51,16 @@ on:
 permissions:
   contents: read
 
-# A push cancels the branch's older push run; each dispatch runs on its own.
+# A newer push to a pull request cancels its running run; other runs finish, and
+# each dispatch runs on its own. The event for a label other than ci-full, which
+# runs nothing, gets a group of its own.
 concurrency:
-  group: e2e-${{ github.ref }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || 'push' }}
-  cancel-in-progress: true
+  group: >-
+    ${{ github.workflow }}-${{ github.event_name }}-${{
+    (github.event_name == 'workflow_dispatch' ||
+    github.event.action == 'labeled' && github.event.label.name != 'ci-full') && github.run_id ||
+    github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   PHENIX_REPOSITORY: GhostofGoes/sceptre-phenix
@@ -60,6 +76,12 @@ env:
 jobs:
   plan:
     name: Plan
+    if: >-
+      github.event_name != 'pull_request' ||
+      (github.event.action != 'closed' &&
+      (github.event.action != 'labeled' || github.event.label.name == 'ci-full') &&
+      (!github.event.pull_request.draft ||
+      contains(github.event.pull_request.labels.*.name, 'ci-full')))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -69,6 +91,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
         with:
+          fetch-depth: 2
           persist-credentials: false
 
       # Never runs. It puts setup-go in actions.lock for phenix's e2e-setup action,
@@ -77,33 +100,27 @@ jobs:
         if: false
         uses: actions/setup-go@v7.1.0
 
+      # The checkout of a pull request is its merge with the base branch, whose
+      # first parent is the base.
       - name: Select topologies and images
         id: plan
         env:
           WANT: ${{ inputs.topologies }}
           CLUSTER: ${{ github.event_name != 'workflow_dispatch' || inputs.cluster }}
+          EVENT: ${{ github.event_name }}
         run: |
-          python3 - <<'EOF'
-          import json, os
-          cfg = json.load(open(".github/e2e/topologies.json"))
-          want = os.environ.get("WANT", "").split() or list(cfg)
-          unknown = [n for n in want if n not in cfg]
-          if unknown:
-              raise SystemExit(f"unknown topologies: {unknown}")
-          tops = [{"name": n, **{k: cfg[n].get(k) for k in ("images", "apps", "lfs", "stage", "extra_apps")}} for n in want]
-          cluster = os.environ["CLUSTER"] == "true"
-          # The cluster job's guests boot the e2e image.
-          images = sorted({i for t in tops for i in t["images"] or []} | ({"e2e"} if cluster else set()))
-          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
-              f.write(f"topologies={json.dumps(tops)}\n")
-              f.write(f"images={json.dumps(images)}\n")
-              f.write(f"cluster={'true' if cluster else 'false'}\n")
-          print(json.dumps(tops, indent=1), images, "cluster:", cluster)
-          EOF
+          set -euo pipefail
+          changed=()
+          if [ "$EVENT" = pull_request ]; then
+            git diff --name-only --no-renames HEAD^1 HEAD | tee "$RUNNER_TEMP/changed"
+            changed=("$RUNNER_TEMP/changed")
+          fi
+          python3 .github/e2e/plan.py "${changed[@]}" | tee -a "$GITHUB_OUTPUT"
 
   images:
     name: Image ${{ matrix.image }}
     needs: plan
+    if: needs.plan.outputs.images != '[]'
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     strategy:
@@ -185,11 +202,16 @@ jobs:
           image-builder: 'true'
           kali-keyring: ${{ startsWith(matrix.image, 'kali') }}
 
+      # Deleting these takes a minute or two, and most runners have the space.
       - name: Free disk space for the build
         if: steps.released.outputs.pulled != 'true' && steps.cache.outputs.cache-hit != 'true'
         run: |
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup || true
-          df -h / /mnt
+          set -euo pipefail
+          df -h /
+          if [ "$(df --output=avail -BG / | tail -1 | tr -dc 0-9)" -lt 60 ]; then
+            sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+            df -h /
+          fi
 
       - name: Build ${{ matrix.image }} with the images Makefile
         if: steps.released.outputs.pulled != 'true' && steps.cache.outputs.cache-hit != 'true'
@@ -242,7 +264,7 @@ jobs:
   topology:
     name: Topology ${{ matrix.topology.name }}
     needs: [plan, images]
-    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.topologies != '[]' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     strategy:
@@ -296,9 +318,16 @@ jobs:
 
       - name: Free disk space for the images
         run: |
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup || true
-          sudo apt-get install -y -q python3-yaml
-          df -h / /mnt
+          set -euo pipefail
+          df -h /
+          if [ "$(df --output=avail -BG / | tail -1 | tr -dc 0-9)" -lt 60 ]; then
+            sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+            df -h /
+          fi
+
+      # The runner images have it.
+      - name: Install PyYAML
+        run: python3 -c 'import yaml' || sudo apt-get install -y -q python3-yaml
 
       - name: Install the phenix apps
         if: matrix.topology.apps
@@ -451,11 +480,17 @@ jobs:
       - name: Set up phenix and minimega (the head node)
         uses: ./phenix/.github/actions/e2e-setup  # zizmor: ignore[self-repository] this action is in the phenix checkout
 
-      - name: Free disk space and load the veth module
+      - name: Free disk space for the cluster
         run: |
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup || true
-          sudo modprobe veth
-          df -h / /mnt
+          set -euo pipefail
+          df -h /
+          if [ "$(df --output=avail -BG / | tail -1 | tr -dc 0-9)" -lt 60 ]; then
+            sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+            df -h /
+          fi
+
+      - name: Load the veth module
+        run: sudo modprobe veth
 
       - name: Download the e2e image
         uses: actions/download-artifact@v8.0.1

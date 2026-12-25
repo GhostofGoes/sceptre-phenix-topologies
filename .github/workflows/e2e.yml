@@ -9,6 +9,8 @@
 # .github/e2e/run_topology.py records every such adaptation, and where each
 # image came from, with the results. The cluster job runs three experiments
 # at once on a head node and two compute nodes (.github/e2e/run_cluster.py).
+# An image that an earlier run built from the same inputs is used again
+# (.github/e2e/images.py).
 #
 # Runs for a pull request, a push to main and by hand. A pull request runs what
 # its changes can affect (.github/e2e/plan.py); the other runs, everything. A
@@ -87,22 +89,35 @@ jobs:
       (!github.event.pull_request.draft ||
       contains(github.event.pull_request.labels.*.name, 'ci-full')))
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read  # to find the images of earlier runs
     outputs:
       topologies: ${{ steps.plan.outputs.topologies }}
-      images: ${{ steps.plan.outputs.images }}
+      images: ${{ steps.images.outputs.build }}
+      image-names: ${{ steps.images.outputs.names }}
       cluster: ${{ steps.plan.outputs.cluster }}
+      phenix-ref: ${{ steps.refs.outputs.phenix }}
+      images-ref: ${{ steps.refs.outputs.images }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 2
           persist-credentials: false
 
-      # Never runs. It puts setup-go in actions.lock for phenix's e2e-setup action,
-      # which gh actions-lock cannot follow. Use the version that e2e-setup uses.
+      # These never run. They put the actions that phenix's e2e-setup action uses
+      # in actions.lock, which gh actions-lock cannot follow. Use its versions.
       - name: Lock the setup-go of e2e-setup
         if: false
         uses: actions/setup-go@v7.1.0
+
+      - name: Lock the cache of e2e-setup
+        if: false
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: unused
+          key: unused
 
       # The checkout of a pull request is its merge with the base branch, whose
       # first parent is the base.
@@ -121,17 +136,6 @@ jobs:
           fi
           python3 .github/e2e/plan.py "${changed[@]}" | tee -a "$GITHUB_OUTPUT"
 
-  images:
-    name: Image ${{ matrix.image }}
-    needs: plan
-    if: needs.plan.outputs.images != '[]'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      matrix:
-        image: ${{ fromJSON(needs.plan.outputs.images) }}
-    steps:
       - name: Check out phenix
         uses: actions/checkout@v7.0.1
         with:
@@ -148,6 +152,66 @@ jobs:
           path: images
           persist-credentials: false
 
+      # Every job uses these commits, so an image is built from what its key names.
+      - name: Resolve the branches to commits
+        id: refs
+        run: |
+          set -euo pipefail
+          for repo in phenix images; do
+            echo "$repo=$(git -C "$repo" rev-parse HEAD)" | tee -a "$GITHUB_OUTPUT"
+          done
+
+      # The month rebuilds every image monthly against current packages.
+      - name: Look for the images of earlier runs
+        id: images
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          HEAD_REPOSITORY_ID: ${{ github.event.pull_request.head.repo.id || github.repository_id }}
+          HEAD_BRANCH: ${{ github.head_ref || github.ref_name }}
+          IMAGES: ${{ steps.plan.outputs.images }}
+          # The same builder inputs as phenix's own image cache key.
+          BUILDER: ${{ hashFiles('phenix/src/go/api/image/**', 'phenix/src/go/cmd/image.go', 'phenix/src/go/types/version/v1/image.go', 'phenix/src/go/tmpl/templates/vmdb.tmpl', 'phenix/src/go/tmpl/templates/miniccc/**', 'phenix/src/go/tmpl/templates/minirouter/**', 'phenix/src/go/tmpl/templates/protonuke/**', 'phenix/src/go/tmpl/tmpl.go', 'phenix/src/go/util/mm/mmcli/**', 'phenix/src/go/util/shell/**', 'phenix/.github/e2e/minimega.ref', 'phenix/.github/e2e/vmdb2.ref', 'phenix/.github/actions/minimega/action.yml', 'phenix/.github/actions/e2e-setup/action.yml', '!phenix/src/go/**/*_test.go') }}
+          RECIPES: images
+          TAG: ${{ inputs.release-tag || 'latest' }}
+        run: |
+          set -euo pipefail
+          mapfile -t images < <(jq -r '.[]' <<<"$IMAGES")
+          IMAGE_KEY="$(date -u +%Y-%m)-${BUILDER:0:16}"
+          PUBLISHED=$(jq -c --arg ot_sim "$OT_SIM_IMAGE" --arg releases "$IMAGES_RELEASES" --arg tag "$TAG" '
+            (if env.IMAGE_SOURCE == "released" then map({key: ., value: "\($releases)/\(.).qc2:\($tag)"}) | from_entries else {} end)
+            + {"ot-sim": $ot_sim}' <<<"$IMAGES")
+          export IMAGE_KEY PUBLISHED
+          python3 .github/e2e/images.py plan "${images[@]}" | tee -a "$GITHUB_OUTPUT"
+
+  # Only the images that no earlier run built.
+  images:
+    name: Image ${{ matrix.image }}
+    needs: plan
+    if: needs.plan.outputs.images != '[]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJSON(needs.plan.outputs.images) }}
+    steps:
+      - name: Check out phenix
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: ${{ env.PHENIX_REPOSITORY }}
+          ref: ${{ needs.plan.outputs.phenix-ref }}
+          path: phenix
+          persist-credentials: false
+
+      - name: Check out the image recipes
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: ${{ env.IMAGES_REPOSITORY }}
+          ref: ${{ needs.plan.outputs.images-ref }}
+          path: images
+          persist-credentials: false
+
       - name: Set up oras
         if: env.IMAGE_SOURCE == 'released' || matrix.image == 'ot-sim'
         uses: oras-project/setup-oras@v2.0.1
@@ -159,48 +223,31 @@ jobs:
         if: env.IMAGE_SOURCE == 'released' || matrix.image == 'ot-sim'
         env:
           IMAGE: ${{ matrix.image }}
-          TAG: ${{ inputs.release-tag || 'latest' }}
+          NAME: ${{ fromJSON(needs.plan.outputs.image-names)[matrix.image] }}
         run: |
           set -euo pipefail
-          ref="$IMAGES_RELEASES/$IMAGE.qc2:$TAG"
+          repository="$IMAGES_RELEASES/$IMAGE.qc2"
           if [ "$IMAGE" = ot-sim ]; then
-            ref=$OT_SIM_IMAGE
+            repository=${OT_SIM_IMAGE%:*}
           fi
-          if ! desc=$(oras manifest fetch --descriptor "$ref"); then
+          # The plan put the digest of a published image in its name.
+          digest=${NAME##*-}
+          if ! [[ $digest =~ ^[0-9a-f]{64}$ ]]; then
             if [ "$IMAGE" = ot-sim ]; then
-              echo "::error::cannot read $ref, and sceptre-phenix-images has no ot-sim recipe"
+              echo "::error::cannot read $OT_SIM_IMAGE, and sceptre-phenix-images has no ot-sim recipe"
               exit 1
             fi
-            echo "::notice::$ref is not published; building $IMAGE instead"
+            echo "::notice::$repository is not published; building $IMAGE instead"
             echo "pulled=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          digest=$(python3 -c 'import json, sys; print(json.loads(sys.argv[1])["digest"])' "$desc")
-          oras pull "$ref" -o e2e-images
+          oras pull "$repository@sha256:$digest" -o e2e-images
           qemu-img info "e2e-images/$IMAGE.qc2" 2>/dev/null || ls -l "e2e-images/$IMAGE.qc2"
-          printf '{"source": "released", "ref": "%s", "digest": "%s"}\n' "$ref" "$digest" > "e2e-images/$IMAGE.source.json"
+          printf '{"source": "released", "ref": "%s", "digest": "sha256:%s"}\n' "$repository" "$digest" > "e2e-images/$IMAGE.source.json"
           echo "pulled=true" >> "$GITHUB_OUTPUT"
 
-      # The month rebuilds every image monthly against current packages.
-      - name: Compute the cache key
-        id: key
-        env:
-          IMAGE: ${{ matrix.image }}
-          RECIPES: ${{ hashFiles('images/Makefile', 'images/overlays/**', 'images/scripts/**') }}
-          # The same builder inputs as phenix's own image cache key.
-          BUILDER: ${{ hashFiles('phenix/src/go/api/image/**', 'phenix/src/go/cmd/image.go', 'phenix/src/go/types/version/v1/image.go', 'phenix/src/go/tmpl/templates/vmdb.tmpl', 'phenix/src/go/tmpl/templates/miniccc/**', 'phenix/src/go/tmpl/templates/minirouter/**', 'phenix/src/go/tmpl/templates/protonuke/**', 'phenix/src/go/tmpl/tmpl.go', 'phenix/src/go/util/mm/mmcli/**', 'phenix/src/go/util/shell/**', 'phenix/.github/e2e/minimega.ref', 'phenix/.github/e2e/vmdb2.ref', 'phenix/.github/actions/minimega/action.yml', 'phenix/.github/actions/e2e-setup/action.yml', '!phenix/src/go/**/*_test.go') }}
-        run: echo "key=topo-image-$IMAGE-$(date -u +%Y-%m)-${RECIPES:0:16}-${BUILDER:0:16}" | tee -a "$GITHUB_OUTPUT"
-
-      - name: Restore the image
-        id: cache
-        if: steps.released.outputs.pulled != 'true'
-        uses: actions/cache/restore@v6.1.0
-        with:
-          path: e2e-images/${{ matrix.image }}.qc2
-          key: ${{ steps.key.outputs.key }}
-
       - name: Set up phenix and minimega, and the image builder
-        if: steps.released.outputs.pulled != 'true' && steps.cache.outputs.cache-hit != 'true'
+        if: steps.released.outputs.pulled != 'true'
         uses: ./phenix/.github/actions/e2e-setup  # zizmor: ignore[self-repository] this action is in the phenix checkout
         with:
           image-builder: 'true'
@@ -208,7 +255,7 @@ jobs:
 
       # Deleting these takes a minute or two, and most runners have the space.
       - name: Free disk space for the build
-        if: steps.released.outputs.pulled != 'true' && steps.cache.outputs.cache-hit != 'true'
+        if: steps.released.outputs.pulled != 'true'
         run: |
           set -euo pipefail
           df -h /
@@ -218,7 +265,7 @@ jobs:
           fi
 
       - name: Build ${{ matrix.image }} with the images Makefile
-        if: steps.released.outputs.pulled != 'true' && steps.cache.outputs.cache-hit != 'true'
+        if: steps.released.outputs.pulled != 'true'
         working-directory: images
         env:
           IMAGE: ${{ matrix.image }}
@@ -231,7 +278,10 @@ jobs:
               INJECT_BASE_IMAGE=mcr.microsoft.com/mirror/docker/library/ubuntu:24.04 \
               make vyos
           else
-            make "$IMAGE" PHENIX="sudo /usr/local/bin/phenix --store.endpoint bolt:///etc/phenix/store.bdb"
+            # The runner's own Ubuntu mirror is close to it. The builder falls back
+            # to the distribution's mirrors when a download fails.
+            mirror=$(awk '$1 ~ /^http/ { print $1; exit }' /etc/apt/apt-mirrors.txt 2>/dev/null || true)
+            make "$IMAGE" ${mirror:+UBUNTU_MIRROR="--mirror=${mirror%/}"} PHENIX="sudo /usr/local/bin/phenix --store.endpoint bolt:///etc/phenix/store.bdb"
           fi
           echo "built $IMAGE in $(( $(date +%s) - start )) s"
           mkdir -p ../e2e-images
@@ -239,31 +289,28 @@ jobs:
           sudo chown "$(id -u):$(id -g)" "../e2e-images/$IMAGE.qc2"
           qemu-img info "../e2e-images/$IMAGE.qc2"
 
-      - name: Save the image
-        if: steps.released.outputs.pulled != 'true' && steps.cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6.1.0
-        with:
-          path: e2e-images/${{ matrix.image }}.qc2
-          key: ${{ steps.key.outputs.key }}
-
       - name: Record where the image came from
         if: steps.released.outputs.pulled != 'true'
         env:
           IMAGE: ${{ matrix.image }}
-          CACHED: ${{ steps.cache.outputs.cache-hit == 'true' }}
         run: |
-          printf '{"source": "built", "ref": "%s@%s", "cached": %s}\n' \
-            "$IMAGES_REPOSITORY" "$(git -C images rev-parse --short HEAD)" "$CACHED" > "e2e-images/$IMAGE.source.json"
+          printf '{"source": "built", "ref": "%s@%s"}\n' \
+            "$IMAGES_REPOSITORY" "$(git -C images rev-parse --short HEAD)" > "e2e-images/$IMAGE.source.json"
 
-      - name: Hand the image to the topology jobs
+      # An artifact, not a cache entry: a repository's cache holds 10 GB, and
+      # the images need more, so each run would evict what the next one needs.
+      - name: Hand the image to the topology jobs and to later runs
         uses: actions/upload-artifact@v7.0.1
         with:
-          name: topo-image-${{ matrix.image }}
+          name: ${{ fromJSON(needs.plan.outputs.image-names)[matrix.image] }}
           path: |
             e2e-images/${{ matrix.image }}.qc2
             e2e-images/${{ matrix.image }}.source.json
           compression-level: 0
-          retention-days: 3
+          retention-days: 30
+          if-no-files-found: error
+          # A re-run of this job uploads the name that its earlier attempt used.
+          overwrite: true
 
   topology:
     name: Topology ${{ matrix.topology.name }}
@@ -271,6 +318,9 @@ jobs:
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.topologies != '[]' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 150
+    permissions:
+      contents: read
+      actions: read  # to download the images of earlier runs
     strategy:
       fail-fast: false
       matrix:
@@ -303,7 +353,7 @@ jobs:
         uses: actions/checkout@v7.0.1
         with:
           repository: ${{ env.PHENIX_REPOSITORY }}
-          ref: ${{ env.PHENIX_REF }}
+          ref: ${{ needs.plan.outputs.phenix-ref }}
           path: phenix
           persist-credentials: false
 
@@ -362,11 +412,16 @@ jobs:
           sudo phenix --store.endpoint bolt:///etc/phenix/store.bdb experiment apps
 
       - name: Download the images
-        uses: actions/download-artifact@v8.0.1
-        with:
-          pattern: topo-image-@(${{ join(matrix.topology.images, '|') }})
-          path: e2e-images
-          merge-multiple: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          HEAD_REPOSITORY_ID: ${{ github.event.pull_request.head.repo.id || github.repository_id }}
+          HEAD_BRANCH: ${{ github.head_ref || github.ref_name }}
+          NAMES: ${{ needs.plan.outputs.image-names }}
+          IMAGES: ${{ join(matrix.topology.images, ' ') }}
+        run: |
+          read -r -a images <<<"$IMAGES"
+          python3 harness/.github/e2e/images.py fetch e2e-images "${images[@]}"
 
       - name: Install the images and stage the topology's files
         env:
@@ -466,6 +521,9 @@ jobs:
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.cluster == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    permissions:
+      contents: read
+      actions: read  # to download the images of earlier runs
     steps:
       - name: Check out the harness
         uses: actions/checkout@v7.0.1
@@ -477,7 +535,7 @@ jobs:
         uses: actions/checkout@v7.0.1
         with:
           repository: ${{ env.PHENIX_REPOSITORY }}
-          ref: ${{ env.PHENIX_REF }}
+          ref: ${{ needs.plan.outputs.phenix-ref }}
           path: phenix
           persist-credentials: false
 
@@ -497,10 +555,13 @@ jobs:
         run: sudo modprobe veth
 
       - name: Download the e2e image
-        uses: actions/download-artifact@v8.0.1
-        with:
-          name: topo-image-e2e
-          path: e2e-images
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          HEAD_REPOSITORY_ID: ${{ github.event.pull_request.head.repo.id || github.repository_id }}
+          HEAD_BRANCH: ${{ github.head_ref || github.ref_name }}
+          NAMES: ${{ needs.plan.outputs.image-names }}
+        run: python3 harness/.github/e2e/images.py fetch e2e-images e2e
 
       - name: Install the image
         run: |

@@ -19,7 +19,7 @@ stages and stops at the first that fails:
             metadata soh_metadata names, and drop soh custom reachability
             tests whose source or target stays off, the custom tests soh_needs
             names when a node they need stays off, and its packet capture of
-            nodes that stay off
+            nodes that stay off. soh's startupDelay is not waited for: see below
   configs   phenix config create
   create    phenix experiment create
   start     phenix experiment start (configure, pre-start, launch, post-start)
@@ -41,6 +41,10 @@ When the committed experiment cannot be created and the topology lists fixes
 (text replacements in its configs) or patches (to the apps it ships), a second
 attempt applies them, so the results also show how far a fixed copy gets. The
 committed attempt decides "result"; the retry's goes in "result_with_fixes".
+The soh, soh-flows and checks stages repeat what failed until it passes. Their
+last try starts when the startupDelay of the scenario's soh app is over, the
+time that the scenario gives its guests to get ready; a scenario without one
+gets a single try.
 Every adaptation and fix is recorded with the results. A cancelled job ends
 the attempt as "cancelled", and a fault in the harness itself as "harness
 error" with its traceback.
@@ -313,8 +317,26 @@ def merge(dst, src):
             yield f"{k}={v}"
 
 
+def seconds(duration):
+    """A Go duration, such as 1m30s, in seconds."""
+    return sum(float(n) * {"h": 3600, "m": 60, "s": 1}[u] for n, u in re.findall(r"([\d.]+)(h|m|s)(?![a-z])", str(duration)))
+
+
+def until(ready_by, step):
+    """Repeat step until it returns True. The last try starts at ready_by or later."""
+    while True:
+        last = time.time() >= ready_by
+        if step() or last:
+            return
+        time.sleep(10)
+
+
 def fit_soh(a, docs, scen):
-    """Fit the soh app the experiment runs to the runner and to the nodes that boot."""
+    """Fit the soh app the experiment runs to the runner and to the nodes that boot.
+
+    Return the seconds that the scenario gives its guests before soh checks them.
+    """
+    delay = 0
     scens = {d["metadata"]["name"]: d for ds in docs.values() for d in ds if d.get("kind") == "Scenario"}
     for app in ((scen or {}).get("spec") or {}).get("apps") or []:
         if app.get("name") != "soh":
@@ -329,6 +351,12 @@ def fit_soh(a, docs, scen):
         over = list(merge(md, a.run.cfg.get("soh_metadata") or {}))
         if over:
             a.note("adaptations", f"soh metadata for the runner: {', '.join(over)}")
+        # The scenarios wait for their slowest guest on a lab's host: 3 to 10
+        # minutes in which most guests here have long been ready.
+        if md.get("startupDelay"):
+            delay = max(delay, seconds(md["startupDelay"]))
+            a.note("adaptations", f"soh checks at once, and again until all pass or its startupDelay ({md['startupDelay']}) is over")
+            md["startupDelay"] = "0s"
         # soh records an error for a custom reachability test whose source or
         # target does not boot (no C2 on the source, no address for the target),
         # while it skips the other checks of such nodes, so drop those tests too.
@@ -359,6 +387,22 @@ def fit_soh(a, docs, scen):
             del caps[h]
         if gone:
             a.note("adaptations", f"soh: packet capture of {', '.join(gone)} dropped, they stay off")
+    return delay
+
+
+def app_status(exp):
+    """What the apps of the experiment recorded in its status."""
+    return (phenix_json("config", "get", f"experiment/{exp}").get("status") or {}).get("apps")
+
+
+def soh_results(soh):
+    """The number of checks that passed in soh's status, and the ones that failed."""
+    results = [(k, h, e) for h in soh.get("hosts") or [] for k, v in h.items() if isinstance(v, list)
+               for e in v if isinstance(e, dict)]
+    # soh stores a reachability check under both of its hosts; count each once.
+    failed = sorted({(k, json.dumps(e.get("metadata") or {"host": h.get("hostname")}, sort_keys=True), e["error"])
+                     for k, h, e in results if e.get("error")})
+    return sum(1 for _, _, e in results if not e.get("error")), failed
 
 
 def attempt(run, label, fixes, patches=()):
@@ -499,7 +543,7 @@ def attempt(run, label, fixes, patches=()):
             n["hardware"]["vcpus"] = info["vcpus_ci"] = 2
     if big:
         a.note("adaptations", f"{len(big)} guests with more than 2 vCPUs get 2 on the 4-vCPU runner")
-    fit_soh(a, docs, scen)
+    delay = fit_soh(a, docs, scen)
     files = []
     for rel, ds in docs.items():
         # Several topologies keep configs of the same file name in different
@@ -531,6 +575,8 @@ def attempt(run, label, fixes, patches=()):
     if not a.stage("start", ok, out, s):
         phenix("experiment", "stop", exp, timeout=900)
         return a.finish("start failed")
+    # Until then, a check that fails can mean that its guest is not ready.
+    ready_by = time.time() + delay
 
     # --- running
     # Apps can add topology nodes at configure (soh's Elastic server) and launch
@@ -606,15 +652,23 @@ def attempt(run, label, fixes, patches=()):
 
     # --- checks
     if cfg.get("checks"):
-        t0, results = time.time(), []
+        t0, results, todo = time.time(), [], []
         for c in cfg["checks"]:
             hosts = sorted(i["hostname"] for _, i in booted if re.search(c["nodes"], i["hostname"]))
-            if not hosts:
-                results.append({"check": c["name"], "node": c["nodes"], "want": c["want"], "got": "(no booted node matches)", "ok": False})
-            for h in hosts:
-                got = guest_run(exp, h, c["script"], int(c.get("wait", 240))) if h in seen else None
-                got = got if got is not None else "(not on C2)" if h not in seen else "(no answer)"
-                results.append({"check": c["name"], "node": h, "want": c["want"], "got": got, "ok": got == c["want"]})
+            for h in hosts or [c["nodes"]]:
+                results.append({"check": c["name"], "node": h, "want": c["want"], "got": "(no booted node matches)", "ok": False})
+                if h in hosts:
+                    todo.append((c, results[-1]))
+
+        def run_checks():
+            for c, r in todo:
+                if not r["ok"]:
+                    got = guest_run(exp, r["node"], c["script"], int(c.get("wait", 240))) if r["node"] in seen else None
+                    r["got"] = got if got is not None else "(not on C2)" if r["node"] not in seen else "(no answer)"
+                    r["ok"] = r["got"] == r["want"]
+            return all(r["ok"] for _, r in todo)
+
+        until(ready_by, run_checks)
         a.rec["checks"] = results
         bad = [r for r in results if not r["ok"]]
         a.stage("checks", not bad, f"{len(results) - len(bad)}/{len(results)} passed"
@@ -629,40 +683,52 @@ def attempt(run, label, fixes, patches=()):
     dropped = sorted(h for h in up if state.get(h) != "RUNNING")
     a.stage("steady", not dropped, "all still running" if not dropped else f"not running: {', '.join(dropped)}",
             round(time.time() - settled))
-    a.rec["app_status"] = (phenix_json("config", "get", f"experiment/{exp}").get("status") or {}).get("apps")
+    a.rec["app_status"] = app_status(exp)
 
-    # --- soh: its checks run in its post-start stage, so they are done by now.
+    # --- soh: its first checks ran in its post-start stage, so they are done by
+    # now. Its running stage does them all again.
     if scen and any(x.get("name") == "soh" for x in (scen.get("spec") or {}).get("apps") or []):
-        soh = (a.rec.get("app_status") or {}).get("soh") or {}
-        # soh stores a reachability check under both of its hosts; count each once.
-        failed = sorted({(k, json.dumps(e.get("metadata") or {"host": h.get("hostname")}, sort_keys=True), e["error"])
-                         for h in soh.get("hosts") or [] for k, v in h.items()
-                         if isinstance(v, list) for e in v if isinstance(e, dict) and e.get("error")})
-        passed = sum(1 for h in soh.get("hosts") or [] for v in h.values() if isinstance(v, list)
-                     for e in v if isinstance(e, dict) and not e.get("error"))
+        t0, runs = time.time(), 0
+
+        def soh_passed():
+            nonlocal runs
+            if runs:
+                phenix("experiment", "trigger", "running", exp, "soh", timeout=1800)
+                a.rec["app_status"] = app_status(exp)
+            runs += 1
+            soh = (a.rec["app_status"] or {}).get("soh") or {}
+            return bool(soh.get("initialized")) and not soh_results(soh)[1]
+
+        until(ready_by, soh_passed)
+        soh = (a.rec["app_status"] or {}).get("soh") or {}
+        passed, failed = soh_results(soh)
         timing = [c for c in failed if re.search(r"c2 (client )?not active", c[2], re.I)]
         listed = [f"{k} {' '.join(f'{x}={y}' for x, y in json.loads(m).items())}: {e}" for k, m, e in failed]
-        a.rec["soh"] = {"initialized": bool(soh.get("initialized")), "passed": passed, "failed": listed}
+        a.rec["soh"] = {"initialized": bool(soh.get("initialized")), "runs": runs, "passed": passed, "failed": listed}
         a.stage("soh", bool(soh.get("initialized")) and not failed,
                 ("not initialized; " if not soh.get("initialized") else "")
                 + f"{passed} checks passed, {len(failed)} failed"
+                + (f", in run {runs}" if runs > 1 else "")
                 + (f" ({len(timing)} before the guest's C2 was active)" if timing else "")
-                + ("; " + "; ".join(listed)[:1500] if listed else ""), 0)
+                + ("; " + "; ".join(listed)[:1500] if listed else ""), round(time.time() - t0))
 
     # --- soh-flows: soh's running stage queries the flows its packet capture
     # collected; the checks before it made traffic between captured hosts.
     if cfg.get("soh_flows"):
-        ok, out, s = phenix("experiment", "trigger", "running", exp, "soh", timeout=1800)
-        pc = ((phenix_json("config", "get", f"experiment/{exp}").get("status") or {}).get("apps") or {}).get("soh") or {}
-        pc = pc.get("packetCapture") or {}
-        hosts = pc.get("hosts") or []
-        seen = set(hosts) if isinstance(hosts, list) else set(hosts or {})
-        missing = [ip for ip in cfg["soh_flows"] if ip not in seen]
-        a.rec["soh_flows"] = {"hosts": sorted(seen), "missing": missing}
-        a.stage("soh-flows", ok and not missing,
-                (f"flows from {', '.join(sorted(seen))}" if seen else "no flows")
-                + (f"; missing {', '.join(missing)}" if missing else "")
-                + ("" if ok else f"; trigger failed: {out[-600:]}"), s)
+        t0, found = time.time(), {}
+
+        def flows_found():
+            ok, out, _ = phenix("experiment", "trigger", "running", exp, "soh", timeout=1800)
+            hosts = (((app_status(exp) or {}).get("soh") or {}).get("packetCapture") or {}).get("hosts") or []
+            found.update(ok=ok, out=out, hosts=sorted(hosts), missing=[ip for ip in cfg["soh_flows"] if ip not in hosts])
+            return ok and not found["missing"]
+
+        until(ready_by, flows_found)
+        a.rec["soh_flows"] = {"hosts": found["hosts"], "missing": found["missing"]}
+        a.stage("soh-flows", found["ok"] and not found["missing"],
+                (f"flows from {', '.join(found['hosts'])}" if found["hosts"] else "no flows")
+                + (f"; missing {', '.join(found['missing'])}" if found["missing"] else "")
+                + ("" if found["ok"] else f"; trigger failed: {found['out'][-600:]}"), round(time.time() - t0))
 
     # --- stop
     ok, out, s = phenix("experiment", "stop", exp, timeout=900)

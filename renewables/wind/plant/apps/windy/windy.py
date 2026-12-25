@@ -74,6 +74,10 @@ class Windy(AppBase):
         # Create script that will remove the VM's EXP interface from phenix bridge
         script_file = f'/phenix/images/{self.exp_name}/disconnect-kali.sh'
 
+        # phenix does not create the experiment's directory under /phenix/images
+        # before post-start, so create it here.
+        os.makedirs(os.path.dirname(script_file), exist_ok=True)
+
         with open(script_file, 'w') as f:
             utils.mako_serve_template('disconnect-kali.mako', self.templates, f, tap=tap)
 

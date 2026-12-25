@@ -137,6 +137,8 @@ We welcome suggestions for improvements! Please open an issue to discuss your id
 
 6. **Open a Pull Request**: Go to the original repository and open a [pull request](https://github.com/sandialabs/sceptre-phenix-topologies/pulls). Provide a clear description of your changes and reference any related issues.
 
+    The end-to-end tests start each topology that the pull request changes under a real phenix and minimega, and check its guests. They start when the pull request is ready for review. On a draft, a maintainer can start them with the `ci-full` label. A run uses the disk images of earlier runs again when their recipes and the image builder are the same. To build all images anew, re-run all jobs of the run that built them.
+
 ## Code Quality
 
 This project uses [prek](https://prek.j178.dev/) (a Rust drop-in alternative to `pre-commit`) to enforce repository-wide checks (shell linting, YAML linting, spell-checking, conventional commit validation, general hygiene, and GitHub Actions security linting with [zizmor](https://docs.zizmor.sh/)). The same checks run in CI via the [Lint workflow](workflows/lint.yml).

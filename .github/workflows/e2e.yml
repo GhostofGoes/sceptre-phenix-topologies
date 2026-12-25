@@ -72,6 +72,10 @@ env:
   IMAGES_RELEASES: ghcr.io/sandialabs/sceptre-phenix-images
   OT_SIM_IMAGE: ghcr.io/patsec/ot-sim.qc2:main
   IMAGE_SOURCE: ${{ inputs.images || 'built' }}
+  # git gives up on a transfer that stalls, so that actions/checkout tries again.
+  # Without a limit, a stall at GitHub can hold a job for two minutes.
+  GIT_HTTP_LOW_SPEED_LIMIT: '1000'
+  GIT_HTTP_LOW_SPEED_TIME: '20'
 
 jobs:
   plan:
@@ -190,7 +194,7 @@ jobs:
       - name: Restore the image
         id: cache
         if: steps.released.outputs.pulled != 'true'
-        uses: actions/cache/restore@v5.1.0
+        uses: actions/cache/restore@v6.1.0
         with:
           path: e2e-images/${{ matrix.image }}.qc2
           key: ${{ steps.key.outputs.key }}
@@ -237,7 +241,7 @@ jobs:
 
       - name: Save the image
         if: steps.released.outputs.pulled != 'true' && steps.cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v5.1.0
+        uses: actions/cache/save@v6.1.0
         with:
           path: e2e-images/${{ matrix.image }}.qc2
           key: ${{ steps.key.outputs.key }}

@@ -13,11 +13,13 @@ stages and stops at the first that fails:
             builds stay off (phenix does that itself for a missing image), keep
             off the nodes keep_off names, size the nodes memory names, and
             scale the booted guests' memory to memory_budget, keeping each
-            node memory_floor names at its floor; then set the soh metadata
-            soh_metadata names, and drop soh custom reachability tests whose
-            source or target stays off, the custom tests soh_needs names
-            when a node they need stays off, and its packet capture of nodes
-            that stay off
+            node memory_floor names at its floor; put the disks that name no
+            interface on virtio, unless default_disks keeps phenix's default,
+            IDE, from which guests boot slowly on a runner; then set the soh
+            metadata soh_metadata names, and drop soh custom reachability
+            tests whose source or target stays off, the custom tests soh_needs
+            names when a node they need stays off, and its packet capture of
+            nodes that stay off
   configs   phenix config create
   create    phenix experiment create
   start     phenix experiment start (configure, pre-start, launch, post-start)
@@ -25,7 +27,6 @@ stages and stops at the first that fails:
             add are recorded too, and one that is not running fails the stage
             unless its disk does not exist (an image no recipe builds)
   c2        every booted guest whose image carries miniccc registers with C2
-  steady    the VMs are still running a minute later
   soh       for a scenario with phenix's state-of-health app, soh finished
             its checks and none failed
   soh-flows for a topology that lists soh_flows, soh's running stage (run
@@ -33,6 +34,7 @@ stages and stops at the first that fails:
             from each listed address
   checks    the per-node checks the topology lists pass, run in the guests
             over C2 (for example that a service the topology needs is up)
+  steady    the VMs are still running, at least a minute after C2
   stop      phenix experiment stop
 
 When the committed experiment cannot be created and the topology lists fixes
@@ -198,6 +200,17 @@ def host_paths(v, key=""):
     elif isinstance(v, list):
         for x in v:
             yield from host_paths(x, key)
+
+
+def virtio_disks(nodes):
+    """Put the disks of nodes that name no interface on virtio, and return how many."""
+    moved = 0
+    for n in nodes:
+        for d in n["hardware"].get("drives") or []:
+            if not d.get("interface"):
+                d["interface"] = "virtio"
+                moved += 1
+    return moved
 
 
 def named_images(v):
@@ -476,6 +489,10 @@ def attempt(run, label, fixes, patches=()):
         a.note("adaptations", f"booted guests ask for {mem_total} MB; scaled to {scaled} MB "
                f"(memory_budget {budget} MB) for the runner"
                + (f", keeping floors {', '.join(f'{h}={mb} MB' for h, mb in floors.items())}" if floors else ""))
+    if not cfg.get("default_disks"):
+        moved = virtio_disks(n for n, _ in booted)
+        if moved:
+            a.note("adaptations", f"{moved} disks on virtio: guests boot slowly from phenix's default, IDE, on a runner")
     big = [i for _, i in booted if i["vcpus"] > 2]
     for n, info in booted:
         if info["vcpus"] > 2:
@@ -585,14 +602,7 @@ def attempt(run, label, fixes, patches=()):
     missing = sorted(c2_want - seen)
     a.stage("c2", not missing, f"{len(c2_want) - len(missing)}/{len(c2_want)} registered"
             + (f"; missing: {', '.join(missing)}" if missing else ""), round(time.time() - t0))
-
-    # --- steady
-    time.sleep(60)
-    rows, _ = mm(".columns name,state vm info", exp)
-    state = {r.get("name"): r.get("state") for r in rows}
-    up = want | {h for h in extra if ran[h] == "RUNNING"}
-    dropped = sorted(h for h in up if state.get(h) != "RUNNING")
-    a.stage("steady", not dropped, "all still running" if not dropped else f"not running: {', '.join(dropped)}", 60)
+    settled = time.time()
 
     # --- checks
     if cfg.get("checks"):
@@ -610,6 +620,15 @@ def attempt(run, label, fixes, patches=()):
         a.stage("checks", not bad, f"{len(results) - len(bad)}/{len(results)} passed"
                 + ("; " + "; ".join(f"{r['check']} on {r['node']}: got {r['got']!r}" for r in bad) if bad else ""),
                 round(time.time() - t0))
+
+    # --- steady: the checks count toward the minute.
+    time.sleep(max(0, settled + 60 - time.time()))
+    rows, _ = mm(".columns name,state vm info", exp)
+    state = {r.get("name"): r.get("state") for r in rows}
+    up = want | {h for h in extra if ran[h] == "RUNNING"}
+    dropped = sorted(h for h in up if state.get(h) != "RUNNING")
+    a.stage("steady", not dropped, "all still running" if not dropped else f"not running: {', '.join(dropped)}",
+            round(time.time() - settled))
     a.rec["app_status"] = (phenix_json("config", "get", f"experiment/{exp}").get("status") or {}).get("apps")
 
     # --- soh: its checks run in its post-start stage, so they are done by now.

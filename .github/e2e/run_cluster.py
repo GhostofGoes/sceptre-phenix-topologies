@@ -388,7 +388,7 @@ def s_create():
         nodes = [{
             "type": "VirtualMachine",
             "general": {"hostname": vm},
-            "hardware": {"os_type": "linux", "vcpus": 1, "memory": 512, "drives": [{"image": "e2e.qc2"}]},
+            "hardware": {"os_type": "linux", "vcpus": 1, "memory": 512, "drives": [{"image": "e2e.qc2", "interface": "virtio"}]},
             "network": {"interfaces": [{"name": "if0", "type": "ethernet", "proto": "static",
                                         "address": address(exp, vm), "mask": 24, "vlan": "LAN"}]},
         } for vm in VMS]
